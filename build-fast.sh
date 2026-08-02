@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OUTPUT_DIR="${SCRIPT_DIR}/output"
 BUILD_DIR="${SCRIPT_DIR}/build"
 
-VERSION="3.0.0"
+VERSION="3.1.0"
 RELEASE="1"
 
 echo "开始构建 luci-app-v2ray ipk 包..."
@@ -62,6 +62,7 @@ cat > "${BUILD_DIR}/CONTROL/postinst" <<'EOF'
 
 if [ -z "${IPKG_INSTROOT}" ] ; then
 	( . /etc/uci-defaults/40_luci-v2ray ) && rm -f /etc/uci-defaults/40_luci-v2ray
+	( . /etc/uci-defaults/41_luci-v2ray-subscription ) && rm -f /etc/uci-defaults/41_luci-v2ray-subscription
 
 	rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/
 
@@ -69,6 +70,7 @@ if [ -z "${IPKG_INSTROOT}" ] ; then
 fi
 
 chmod 755 "${IPKG_INSTROOT}/etc/init.d/v2ray" >/dev/null 2>&1
+chmod 755 "${IPKG_INSTROOT}/usr/lib/v2ray/subscription_update.sh" >/dev/null 2>&1
 ln -sf "../init.d/v2ray" \
 	"${IPKG_INSTROOT}/etc/rc.d/S99v2ray" >/dev/null 2>&1
 
@@ -104,6 +106,10 @@ chmod 755 "${BUILD_DIR}/etc/init.d/v2ray"
 find "${BUILD_DIR}" -type f -name "*.sh" -exec chmod 755 {} \; 2>/dev/null || true
 find "${BUILD_DIR}" -type f -path "*/etc/init.d/*" -exec chmod 755 {} \; 2>/dev/null || true
 find "${BUILD_DIR}" -type f -path "*/etc/uci-defaults/*" -exec chmod 755 {} \; 2>/dev/null || true
+find "${BUILD_DIR}" -type f -path "*/usr/lib/v2ray/*" -exec chmod 755 {} \; 2>/dev/null || true
+
+# 清理 DOS 行尾符（防止 Windows 编辑导致 OpenWrt 运行异常）
+find "${BUILD_DIR}" -type f \( -name "*.sh" -o -name "v2ray" -o -path "*/etc/config/*" -o -path "*/etc/uci-defaults/*" \) -exec sed -i 's/\r$//' {} \; 2>/dev/null || true
 
 # 下载 ipkg-build（如果不存在）
 if [ ! -f "${SCRIPT_DIR}/ipkg-build" ]; then
