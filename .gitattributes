@@ -1,0 +1,24 @@
+# Force LF line endings for all text files
+* text=auto eol=lf
+
+# Shell scripts must always be LF (critical for OpenWrt)
+root/etc/init.d/* text eol=lf
+root/etc/uci-defaults/* text eol=lf
+root/etc/firewall.v2ray text eol=lf
+*.sh text eol=lf
+
+# Lua files
+*.lua text eol=lf
+
+# Config files
+root/etc/config/* text eol=lf
+*.json text eol=lf
+
+# Translation files
+*.po text eol=lf
+*.pot text eol=lf
+
+# Binary files should not be modified
+*.png binary
+*.jpg binary
+*.ico binary

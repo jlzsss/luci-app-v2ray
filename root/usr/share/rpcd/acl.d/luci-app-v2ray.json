@@ -1,0 +1,26 @@
+{
+	"luci-app-v2ray": {
+		"description": "Grant access for luci-app-v2ray",
+		"read": {
+			"file": {
+				"/etc/firewall.v2ray": ["read"],
+				"/etc/v2ray/*": ["read"],
+				"/var/etc/v2ray/*": ["read"],
+				"/var/run/v2ray.*.pid": ["read"],
+				"/proc/*/cmdline": ["read"],
+				"/tmp/v2ray_subscribe.log": ["read"]
+			},
+			"uci": ["dhcp", "firewall", "v2ray"]
+		},
+		"write": {
+			"file": {
+				"/etc/v2ray/*": ["write"],
+				"/etc/init.d/firewall": ["exec"],
+				"/etc/init.d/v2ray": ["exec"],
+				"/usr/bin/v2ray": ["exec"],
+				"/usr/lib/v2ray/subscription_update.sh": ["exec"]
+			},
+			"uci": ["dhcp", "firewall", "v2ray"]
+		}
+	}
+}

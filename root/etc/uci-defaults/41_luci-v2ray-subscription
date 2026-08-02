@@ -1,0 +1,16 @@
+#!/bin/sh
+# Initialize subscription UCI config sections for luci-app-v2ray
+
+# Check if global_subscribe section exists
+has_global_subscribe=$(uci -q show v2ray.@global_subscribe[0] 2>/dev/null)
+
+if [ -z "$has_global_subscribe" ]; then
+	uci add v2ray global_subscribe >/dev/null 2>&1
+	uci set v2ray.@global_subscribe[-1].auto_update='0'
+	uci set v2ray.@global_subscribe[-1].auto_update_time='0 6 * * *'
+	uci set v2ray.@global_subscribe[-1].user_agent='v2rayN/9.99'
+	uci set v2ray.@global_subscribe[-1].filter_mode='0'
+	uci commit v2ray
+fi
+
+exit 0

@@ -1,0 +1,177 @@
+<%#
+	Copyright 2019-2020 Xingwang Liao <kuoruan@gmail.com>
+	Licensed to the public under the MIT License.
+-%>
+
+<%
+local dsp = require "luci.dispatcher"
+-%>
+
+<div class="cbi-section">
+	<h3><%:Subscription Operations%></h3>
+	<div class="cbi-section-descr">
+		<input type="button" class="cbi-button cbi-button-apply" id="btn-subscribe-all" value="<%:Update All Subscriptions%>" onclick="return subscribe_all(this);" />
+		<input type="button" class="cbi-button cbi-button-remove" id="btn-delete-all" value="<%:Delete All Subscribed Nodes%>" onclick="return delete_all_nodes(this);" style="margin-left: 10px;" />
+		<input type="checkbox" id="chk-restart" checked="checked" style="margin-left: 15px;" />
+		<label for="chk-restart"><%:Restart service after update%></label>
+		<span id="subscribe-status-msg" style="margin-left: 15px; color: #666;"></span>
+	</div>
+</div>
+
+<script type="text/javascript">//<![CDATA[
+	var subscribePolling = null;
+
+	function manual_subscribe(section, btn) {
+		if (!confirm('<%:Are you sure you want to update this subscription?%>')) {
+			return false;
+		}
+
+		var restart = document.getElementById('chk-restart').checked ? '1' : '0';
+		btn.disabled = true;
+		btn.value = '<%:Updating...%>';
+		setStatusMsg('<%:Subscription update started...%>', 'orange');
+
+		(new XHR()).post('<%=dsp.build_url("admin/services/v2ray/subscribe-update")%>',
+			{ token: '<%=token%>', section: section, restart: restart },
+			function(x, data) {
+				if (x.status === 200 && data && data.success) {
+					startStatusPolling();
+				} else {
+					btn.disabled = false;
+					btn.value = '<%:Update%>';
+					setStatusMsg(data ? data.message : '<%:Request failed%>', 'red');
+				}
+			}
+		);
+		return false;
+	}
+
+	function subscribe_all(btn) {
+		if (!confirm('<%:Are you sure you want to update all subscriptions?%>')) {
+			return false;
+		}
+
+		var restart = document.getElementById('chk-restart').checked ? '1' : '0';
+		btn.disabled = true;
+		btn.value = '<%:Updating...%>';
+		setStatusMsg('<%:Updating all subscriptions...%>', 'orange');
+
+		(new XHR()).post('<%=dsp.build_url("admin/services/v2ray/subscribe-update")%>',
+			{ token: '<%=token%>', section: 'all', restart: restart },
+			function(x, data) {
+				if (x.status === 200 && data && data.success) {
+					startStatusPolling();
+				} else {
+					btn.disabled = false;
+					btn.value = '<%:Update All Subscriptions%>';
+					setStatusMsg(data ? data.message : '<%:Request failed%>', 'red');
+				}
+			}
+		);
+		return false;
+	}
+
+	function delete_subscribe_nodes(section, btn) {
+		if (!confirm('<%:Are you sure you want to delete all nodes from this subscription?%>')) {
+			return false;
+		}
+
+		btn.disabled = true;
+		btn.value = '<%:Deleting...%>';
+
+		(new XHR()).post('<%=dsp.build_url("admin/services/v2ray/subscribe-delete-nodes")%>',
+			{ token: '<%=token%>', section: section },
+			function(x, data) {
+				btn.disabled = false;
+				btn.value = '<%:Delete%>';
+				if (x.status === 200 && data && data.success) {
+					setStatusMsg(data.message, 'green');
+					setTimeout(function() { window.location.reload(); }, 1500);
+				} else {
+					setStatusMsg(data ? data.message : '<%:Request failed%>', 'red');
+				}
+			}
+		);
+		return false;
+	}
+
+	function delete_all_nodes(btn) {
+		if (!confirm('<%:Are you sure you want to delete ALL subscribed nodes? This cannot be undone!%>')) {
+			return false;
+		}
+
+		btn.disabled = true;
+		btn.value = '<%:Deleting...%>';
+
+		(new XHR()).post('<%=dsp.build_url("admin/services/v2ray/subscribe-delete-nodes")%>',
+			{ token: '<%=token%>', section: 'all' },
+			function(x, data) {
+				btn.disabled = false;
+				btn.value = '<%:Delete All Subscribed Nodes%>';
+				if (x.status === 200 && data && data.success) {
+					setStatusMsg(data.message, 'green');
+					setTimeout(function() { window.location.reload(); }, 1500);
+				} else {
+					setStatusMsg(data ? data.message : '<%:Request failed%>', 'red');
+				}
+			}
+		);
+		return false;
+	}
+
+	function setStatusMsg(msg, color) {
+		var el = document.getElementById('subscribe-status-msg');
+		if (el) {
+			el.textContent = msg;
+			el.style.color = color || '#666';
+		}
+	}
+
+	function startStatusPolling() {
+		if (subscribePolling) return;
+		subscribePolling = setInterval(checkSubscribeStatus, 3000);
+		checkSubscribeStatus();
+	}
+
+	function checkSubscribeStatus() {
+		(new XHR()).get('<%=dsp.build_url("admin/services/v2ray/subscribe-status")%>',
+			{ token: '<%=token%>' },
+			function(x, data) {
+				if (x.status === 200 && data) {
+					if (data.updating) {
+						setStatusMsg('<%:Subscription updating in progress...%>', 'orange');
+					} else {
+						setStatusMsg('<%:Subscription update completed%>', 'green');
+						stopStatusPolling();
+						setTimeout(function() { window.location.reload(); }, 2000);
+					}
+				}
+			}
+		);
+	}
+
+	function stopStatusPolling() {
+		if (subscribePolling) {
+			clearInterval(subscribePolling);
+			subscribePolling = null;
+		}
+		var btnAll = document.getElementById('btn-subscribe-all');
+		if (btnAll) {
+			btnAll.disabled = false;
+			btnAll.value = '<%:Update All Subscriptions%>';
+		}
+	}
+
+	// Check status on page load
+	(function() {
+		(new XHR()).get('<%=dsp.build_url("admin/services/v2ray/subscribe-status")%>',
+			{ token: '<%=token%>' },
+			function(x, data) {
+				if (x.status === 200 && data && data.updating) {
+					setStatusMsg('<%:Subscription updating in progress...%>', 'orange');
+					startStatusPolling();
+				}
+			}
+		);
+	})();
+//]]></script>
