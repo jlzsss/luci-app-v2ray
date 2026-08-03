@@ -21,8 +21,8 @@ local dsp = require "luci.dispatcher"
 			}
 			var v2rayStatusElm = document.getElementById('v2ray_status');
 			v2rayStatusElm.innerHTML = data.running
-				? '<%:Running%>'
-				: '<%:Not Running%>';
+				? '<span style="color: green; font-weight: bold;"><%:Running%></span>'
+				: '<span style="color: white; background-color: #666; padding: 0 4px;"><%:Not Running%></span>';
 		}
 	);
 

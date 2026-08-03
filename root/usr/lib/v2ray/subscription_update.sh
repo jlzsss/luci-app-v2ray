@@ -712,13 +712,30 @@ update_subscription() {
 }
 
 # Update all subscriptions
+# NOTE: do NOT use "uci foreach" here, it runs the block in a subshell
+# where shell functions and variables (e.g. DOWNLOADER) are NOT inherited.
 update_all() {
 	local restart="${1:-0}"
 	local ret=0
+	local sections section
 
-	uci foreach v2ray subscribe_list "
-		update_subscription \"\$CONFIG_SECTION\" \"$restart\"
-	"
+	sections=$(uci -q show v2ray | grep '=subscribe_list$' | sed 's/^v2ray\.\([^=]*\)=subscribe_list$/\1/')
+
+	if [ -z "$sections" ]; then
+		log_err "No subscription found"
+		return 1
+	fi
+
+	for section in $sections; do
+		# Skip restarting service for each subscription; do it once at the end
+		update_subscription "$section" 0 || ret=$?
+	done
+
+	# Restart service only once after all subscriptions updated
+	if [ "$restart" = "1" ]; then
+		log_info "Restarting v2ray service..."
+		/etc/init.d/v2ray restart >/dev/null 2>&1 &
+	fi
 
 	return $ret
 }
