@@ -1769,7 +1769,7 @@ add_inbound_setting() {
 	test -n "$ss_security" && \
 		json_add_string "security" "$ss_security"
 
-	if [ "x$ss_security" = "tls" ] ; then
+	if [ "x$ss_security" = "xtls" ] ; then
 		json_add_object "tlsSettings"
 
 		test -n "$ss_tls_server_name" && \
@@ -1784,9 +1784,10 @@ add_inbound_setting() {
 			json_close_array # alpn
 		fi
 
-		json_add_boolean "allowInsecure" "$ss_tls_allow_insecure"
-		json_add_boolean "allowInsecureCiphers" "$ss_tls_allow_insecure_ciphers"
-		json_add_boolean "disableSystemRoot" "$ss_tls_disable_system_root"
+		# Defensive defaults: json_add_boolean requires 0 or 1, empty value produces invalid JSON
+		json_add_boolean "allowInsecure" "${ss_tls_allow_insecure:-0}"
+		json_add_boolean "allowInsecureCiphers" "${ss_tls_allow_insecure_ciphers:-0}"
+		json_add_boolean "disableSystemRoot" "${ss_tls_disable_system_root:-0}"
 
 		test -n "$ss_tls_fingerprint" && \
 			json_add_string "fingerprint" "$ss_tls_fingerprint"
@@ -1819,7 +1820,7 @@ add_inbound_setting() {
 		json_close_object # tlsSettings
 	fi
 
-	if [ "x$ss_security" = "reality" ] ; then
+	if [ "x$ss_security" = "xreality" ] ; then
 		json_add_object "realitySettings"
 
 		test -n "$ss_reality_show" && [ "x$ss_reality_show" = "x1" ] && \
@@ -2185,6 +2186,8 @@ add_outbound_setting() {
 	ss_network="$(printf '%s' "$ss_network" | tr -d '\r')"
 	protocol="$(printf '%s' "$protocol" | tr -d '\r')"
 
+	_info "Outbound $section: protocol=$protocol, ss_security=$ss_security"
+
 	# Recover ss_tls_server_name if host validation failed due to \r contamination
 	if [ -z "$ss_tls_server_name" ] ; then
 		local _raw_sni
@@ -2464,7 +2467,7 @@ add_outbound_setting() {
 	test -n "$ss_security" && \
 		json_add_string "security" "$ss_security"
 
-	if [ "x$ss_security" = "tls" ] ; then
+	if [ "x$ss_security" = "xtls" ] ; then
 		json_add_object "tlsSettings"
 
 		test -n "$ss_tls_server_name" && \
@@ -2479,9 +2482,10 @@ add_outbound_setting() {
 			json_close_array # alpn
 		fi
 
-		json_add_boolean "allowInsecure" "$ss_tls_allow_insecure"
-		json_add_boolean "allowInsecureCiphers" "$ss_tls_allow_insecure_ciphers"
-		json_add_boolean "disableSystemRoot" "$ss_tls_disable_system_root"
+		# Defensive defaults: json_add_boolean requires 0 or 1, empty value produces invalid JSON
+		json_add_boolean "allowInsecure" "${ss_tls_allow_insecure:-0}"
+		json_add_boolean "allowInsecureCiphers" "${ss_tls_allow_insecure_ciphers:-0}"
+		json_add_boolean "disableSystemRoot" "${ss_tls_disable_system_root:-0}"
 
 		test -n "$ss_tls_fingerprint" && \
 			json_add_string "fingerprint" "$ss_tls_fingerprint"
@@ -2491,6 +2495,12 @@ add_outbound_setting() {
 			json_add_string "maxVersion" "$ss_tls_max_version"
 		test -n "$ss_tls_cipher_suites" && \
 			json_add_string "cipherSuites" "$ss_tls_cipher_suites"
+		if [ "x$ss_tls_prefer_server_cipher_suites" = "x1" ] ; then
+			json_add_boolean "preferServerCipherSuites" "1"
+		fi
+		if [ "x$ss_tls_reject_unknown_sni" = "x1" ] ; then
+			json_add_boolean "rejectUnknownSni" "1"
+		fi
 		test -n "$ss_tls_pinned_peer_certificate_chain" && \
 			json_add_string "pinnedPeerCertificateChain" "$ss_tls_pinned_peer_certificate_chain"
 
@@ -2508,7 +2518,7 @@ add_outbound_setting() {
 		json_close_object # tlsSettings
 	fi
 
-	if [ "x$ss_security" = "reality" ] ; then
+	if [ "x$ss_security" = "xreality" ] ; then
 		json_add_object "realitySettings"
 
 		test -n "$ss_reality_fingerprint" && \
@@ -3088,6 +3098,7 @@ start_instance() {
 
 			local os
 			for os in $outbounds ; do
+				_info "Processing outbound: $os"
 				add_outbound_setting "$os"
 			done
 
@@ -3095,6 +3106,7 @@ start_instance() {
 		fi
 
 		json_dump -i >"$temp_config"
+		_info "Generated config written to: $temp_config"
 
 		json_cleanup
 		json_set_namespace "$old_ns"
@@ -3152,6 +3164,17 @@ start_instance() {
 
 start_service() {
 	clear_transparent_proxy
+
+	# Strip ALL carriage returns from config file before loading.
+	# \r contamination causes uci_validate_section to reject values
+	# (e.g., "tls\r" fails or("none","tls","reality") validation),
+	# which prevents tlsSettings/realitySettings from being generated.
+	# Using tr -d is more reliable than sed -i on all OpenWrt versions.
+	if [ -f /etc/config/$NAME ]; then
+		tr -d '\r' < /etc/config/$NAME > /tmp/v2ray_config_clean
+		cat /tmp/v2ray_config_clean > /etc/config/$NAME
+		rm -f /tmp/v2ray_config_clean
+	fi
 
 	config_load "$NAME"
 
