@@ -47,11 +47,13 @@ o:value("linear", "Linear")
 o:value("mph", "MPH (faster)")
 
 o = s1:option(MultiValue, "rules", translate("Rules"), translate("Select routing rules to use"))
+o.template = "v2ray/multiselect"
 for _, v in ipairs(rule_keys) do
 	o:value(v, rule_table[v])
 end
 
 o = s1:option(MultiValue, "balancers", translate("Balancers"), translate("Select routing balancers to use"))
+o.template = "v2ray/multiselect"
 for _, v in ipairs(balancer_keys) do
 	o:value(v, balancer_table[v])
 end

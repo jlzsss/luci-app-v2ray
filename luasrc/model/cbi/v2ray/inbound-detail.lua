@@ -71,6 +71,7 @@ o.datatype = "port"
 
 o = s:option(MultiValue, "s_dokodemo_door_network", "%s - %s" % { "Dokodemo-door", translate("Network") },
 	translate("If transparent proxy enabled on current inbound, this option will be ignored."))
+o.template = "v2ray/multiselect"
 o:depends("protocol", "dokodemo-door")
 o:value("tcp")
 o:value("udp")
@@ -154,6 +155,7 @@ o = s:option(Flag, "s_shadowsocks_ota", "%s - %s" % { "Shadowsocks", translate("
 o:depends("protocol", "shadowsocks")
 
 o = s:option(MultiValue, "s_shadowsocks_network", "%s - %s" % { "Shadowsocks", translate("Network") })
+o.template = "v2ray/multiselect"
 o:depends("protocol", "shadowsocks")
 o:value("tcp")
 o:value("udp")
@@ -613,6 +615,7 @@ o = s:option(Value, "tag", translate("Tag"))
 o = s:option(Flag, "sniffing_enabled", "%s - %s" %{ translate("Sniffing"), translate("Enabled") })
 
 o = s:option(MultiValue, "sniffing_dest_override", "%s - %s" % { translate("Sniffing"), translate("Dest override") })
+o.template = "v2ray/multiselect"
 o:value("http")
 o:value("tls")
 o:value("quic")

@@ -1,0 +1,195 @@
+<%#
+ Copyright 2019-2025 Xingwang Liao <kuoruan@gmail.com>
+ Licensed to the public under the MIT License.
+
+ Dropdown multi-select widget for CBI MultiValue options.
+ Renders a collapsible dropdown with checkboxes, a "selected | labels"
+ summary and an "N/M" counter badge. Hidden native checkboxes keep the
+ standard MultiValue form submission (name = cbid), so save behavior is
+ identical to the default checkbox widget.
+-%>
+<%+cbi/valueheader%>
+<%-
+	local keylist = self.keylist or {}
+	local vallist = self.vallist or {}
+	local total = #keylist
+
+	local raw = self:cfgvalue(section)
+	local selected = {}
+	if type(raw) == "table" then
+		for _, v in ipairs(raw) do
+			selected[v] = true
+		end
+	elseif type(raw) == "string" then
+		for v in raw:gmatch("%S+") do
+			selected[v] = true
+		end
+	end
+
+	local selcount = 0
+	for _, key in ipairs(keylist) do
+		if selected[key] then
+			selcount = selcount + 1
+		end
+	end
+
+	local wid = "v2ray_ms_" .. cbid:gsub("[^%w]", "_")
+-%>
+<style>
+.v2ray-ms { position: relative; width: 100%; max-width: 21rem; }
+.v2ray-ms-field {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: .5em;
+	min-height: 2.2em;
+	padding: .35em .6em;
+	background: var(--white, #fff);
+	border: 1px solid #ccc;
+	border-left: 4px solid var(--primary, #36c);
+	border-radius: 3px;
+	cursor: pointer;
+	user-select: none;
+}
+.v2ray-ms-field:focus { outline: 1px solid var(--primary, #36c); }
+.v2ray-ms-text {
+	flex: 1 1 auto;
+	overflow: hidden;
+	text-overflow: ellipsis;
+	white-space: nowrap;
+	color: inherit;
+}
+.v2ray-ms-count {
+	flex: 0 0 auto;
+	padding: .1em .5em;
+	font-size: .85em;
+	color: var(--white, #fff);
+	background: #5a5a6e;
+	background: var(--gray-dark, #5a5a6e);
+	border-radius: 3px;
+	white-space: nowrap;
+}
+.v2ray-ms-drop {
+	position: absolute;
+	left: 0;
+	right: 0;
+	z-index: 1010;
+	max-height: 16em;
+	overflow-y: auto;
+	margin-top: 2px;
+	background: var(--white, #fff);
+	border: 1px solid #ccc;
+	border-radius: 3px;
+	box-shadow: 0 2px 6px rgba(0, 0, 0, .25);
+}
+.v2ray-ms-item {
+	position: relative;
+	display: flex;
+	align-items: center;
+	gap: .6em;
+	margin: 0;
+	padding: .45em .6em;
+	cursor: pointer;
+	font-weight: normal;
+}
+.v2ray-ms-item:hover { background: rgba(0, 0, 0, .06); }
+.v2ray-ms-input { position: absolute; opacity: 0; width: 0; height: 0; }
+.v2ray-ms-box {
+	position: relative;
+	flex: 0 0 auto;
+	width: 1.1em;
+	height: 1.1em;
+	background: transparent;
+	border: 1px solid #999;
+	border-radius: .25em;
+}
+.v2ray-ms-checked > .v2ray-ms-box {
+	background: var(--primary, #36c);
+	border-color: var(--primary, #36c);
+}
+.v2ray-ms-checked > .v2ray-ms-box::after {
+	content: "";
+	position: absolute;
+	left: .36em;
+	top: .1em;
+	width: .28em;
+	height: .62em;
+	border: solid var(--white, #fff);
+	border-width: 0 2px 2px 0;
+	transform: rotate(45deg);
+}
+.v2ray-ms-checked > .v2ray-ms-name { color: var(--primary, #36c); }
+</style>
+<div class="v2ray-ms" id="<%=wid%>">
+	<div class="v2ray-ms-field" tabindex="0" role="button" aria-haspopup="listbox">
+		<span class="v2ray-ms-text"></span>
+		<span class="v2ray-ms-count"><%=selcount%>/<%=total%></span>
+	</div>
+	<div class="v2ray-ms-drop" style="display:none" role="listbox" aria-multiselectable="true">
+		<% for i, key in ipairs(keylist) do %>
+		<label class="v2ray-ms-item<%= selected[key] and " v2ray-ms-checked" or "" %>">
+			<input type="checkbox" class="v2ray-ms-input" name="<%=cbid%>" value="<%=key%>"<%= selected[key] and " checked" or "" %> />
+			<span class="v2ray-ms-box" aria-hidden="true"></span>
+			<span class="v2ray-ms-name"><%=vallist[i] or key%></span>
+		</label>
+		<% end %>
+	</div>
+</div>
+<script type="text/javascript">
+//<![CDATA[
+(function () {
+	var wrap = document.getElementById('<%=wid%>');
+	if (!wrap) return;
+
+	var field = wrap.querySelector('.v2ray-ms-field');
+	var drop = wrap.querySelector('.v2ray-ms-drop');
+	var textEl = wrap.querySelector('.v2ray-ms-text');
+	var countEl = wrap.querySelector('.v2ray-ms-count');
+	var inputs = wrap.querySelectorAll('.v2ray-ms-input');
+	var total = <%=total%>;
+
+	function refresh() {
+		var labels = [], n = 0;
+		for (var i = 0; i < inputs.length; i++) {
+			var item = inputs[i].parentNode;
+			if (inputs[i].checked) {
+				n++;
+				var nameEl = item.querySelector('.v2ray-ms-name');
+				if (nameEl) labels.push(nameEl.textContent);
+				item.classList.add('v2ray-ms-checked');
+			} else {
+				item.classList.remove('v2ray-ms-checked');
+			}
+		}
+		textEl.textContent = labels.join(' | ');
+		countEl.textContent = n + '/' + total;
+	}
+
+	function toggleDrop() {
+		drop.style.display = drop.style.display === 'none' ? 'block' : 'none';
+	}
+
+	field.addEventListener('click', function (e) {
+		e.stopPropagation();
+		toggleDrop();
+	});
+	field.addEventListener('keydown', function (e) {
+		if (e.key === 'Enter' || e.key === ' ') {
+			e.preventDefault();
+			toggleDrop();
+		}
+	});
+	drop.addEventListener('click', function (e) {
+		e.stopPropagation();
+	});
+	document.addEventListener('click', function () {
+		drop.style.display = 'none';
+	});
+	for (var i = 0; i < inputs.length; i++) {
+		inputs[i].addEventListener('change', refresh);
+	}
+	refresh();
+})();
+//]]>
+</script>
+<%+cbi/valuefooter%>

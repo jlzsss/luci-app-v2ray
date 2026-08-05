@@ -64,6 +64,7 @@ o.datatype = "port"
 o = s:option(MultiValue, "lan_ifaces", translate("LAN interfaces"), translate("Enable proxy on selected interfaces."))
 o.delimiter = " "
 o.forcewrite = true
+o.template = "v2ray/multiselect"
 o.cfgvalue = function(...)
 	local v = MultiValue.cfgvalue(...)
 	if not v then

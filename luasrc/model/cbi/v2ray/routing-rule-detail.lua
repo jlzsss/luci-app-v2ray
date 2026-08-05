@@ -41,6 +41,7 @@ o = s:option(DynamicList, "source_port", translate("Source port"))
 o.datatype = "or(port, portrange)"
 
 o = s:option(MultiValue, "network", translate("Network"))
+o.template = "v2ray/multiselect"
 o:value("tcp")
 o:value("udp")
 
@@ -51,6 +52,7 @@ o = s:option(DynamicList, "user", translate("User"))
 o = s:option(DynamicList, "inbound_tag", translate("Inbound tag"))
 
 o = s:option(MultiValue, "protocol", translate("Protocol"))
+o.template = "v2ray/multiselect"
 o:value("http")
 o:value("tls")
 o:value("bittorrent")

@@ -29,6 +29,7 @@ o = s1:option(Flag, "enabled", translate("Enabled"))
 o.rmempty = false
 
 o = s1:option(MultiValue, "levels", translate("Levels"), translate("Select policy levels"))
+o.template = "v2ray/multiselect"
 for _, v in ipairs(level_keys) do
 	o:value(v, level_table[v])
 end

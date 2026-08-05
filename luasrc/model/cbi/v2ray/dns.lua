@@ -52,6 +52,7 @@ o = s1:option(DynamicList, "hosts", translate("Hosts"),
 	translatef("A list of static addresses, format: <code>domain|address</code>. eg: %s", "google.com|127.0.0.1"))
 
 o = s1:option(MultiValue, "servers", translate("DNS Servers"), translate("Select DNS servers to use"))
+o.template = "v2ray/multiselect"
 for _, v in ipairs(dns_keys) do
 	o:value(v, dns_table[v])
 end
