@@ -70,6 +70,78 @@ s.create = function(...)
 	end
 end
 
+-- Cascade delete: removing a subscription row must also remove its
+-- imported outbound nodes, otherwise they become orphans in Outbound list.
+s.remove = function (self, sid)
+	local map_uci = self.map.uci
+
+	local to_delete = {}
+	local deleted_tags = {}
+	map_uci:foreach("v2ray", "outbound", function (o)
+		if o["subscribe_tag"] == sid then
+			to_delete[#to_delete + 1] = o[".name"]
+			-- Nodes without explicit tag use section name as V2Ray tag
+			local node_tag = o["tag"]
+			if not node_tag or node_tag == "" then
+				node_tag = o[".name"]
+			end
+			deleted_tags[node_tag] = true
+		end
+	end)
+
+	if #to_delete > 0 then
+		-- Remove nodes from main.outbounds list
+		local outbounds = map_uci:get_list("v2ray", "main", "outbounds") or {}
+		local new_outbounds = {}
+		for _, v in ipairs(outbounds) do
+			local found = false
+			for _, del in ipairs(to_delete) do
+				if v == del then
+					found = true
+					break
+				end
+			end
+			if not found then
+				new_outbounds[#new_outbounds + 1] = v
+			end
+		end
+
+		-- Delete outbound sections
+		for _, v in ipairs(to_delete) do
+			map_uci:delete("v2ray", v)
+		end
+
+		if #new_outbounds > 0 then
+			map_uci:set_list("v2ray", "main", "outbounds", new_outbounds)
+		else
+			map_uci:delete("v2ray", "main", "outbounds")
+		end
+
+		-- Fix routing rules that reference deleted node tags
+		if next(deleted_tags) then
+			local fallback_tag = nil
+			if #new_outbounds > 0 then
+				fallback_tag = map_uci:get("v2ray", new_outbounds[1], "tag")
+				if not fallback_tag or fallback_tag == "" then
+					fallback_tag = new_outbounds[1]
+				end
+			end
+
+			map_uci:foreach("v2ray", "routing_rule", function (r)
+				if r["outbound_tag"] and deleted_tags[r["outbound_tag"]] then
+					if fallback_tag then
+						map_uci:set("v2ray", r[".name"], "outbound_tag", fallback_tag)
+					else
+						map_uci:delete("v2ray", r[".name"], "outbound_tag")
+					end
+				end
+			end)
+		end
+	end
+
+	return TypedSection.remove(self, sid)
+end
+
 o = s:option(Flag, "enabled", translate("Enable"))
 o.default = "1"
 o.rmempty = false

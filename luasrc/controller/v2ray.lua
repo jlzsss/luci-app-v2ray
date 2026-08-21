@@ -539,9 +539,30 @@ function subscribe_delete_nodes()
 
 	-- Find and delete outbound sections with matching subscribe_tag
 	local to_delete = {}
+	local deleted_tags = {}
 	uci:foreach("v2ray", "outbound", function(s)
-		if s["subscribe_tag"] == section then
-			to_delete[#to_delete + 1] = s[".name"]
+		-- When section is "all", match any node that has a subscribe_tag
+		-- Otherwise, match nodes with the specific subscribe_tag
+		if section == "all" then
+			if s["subscribe_tag"] and s["subscribe_tag"] ~= "" then
+				to_delete[#to_delete + 1] = s[".name"]
+				-- Collect tags of deleted nodes for routing rule cleanup
+				local node_tag = s["tag"]
+				if not node_tag or node_tag == "" then
+					node_tag = s[".name"]
+				end
+				deleted_tags[node_tag] = true
+			end
+		else
+			if s["subscribe_tag"] == section then
+				to_delete[#to_delete + 1] = s[".name"]
+				-- Collect tags of deleted nodes for routing rule cleanup
+				local node_tag = s["tag"]
+				if not node_tag or node_tag == "" then
+					node_tag = s[".name"]
+				end
+				deleted_tags[node_tag] = true
+			end
 		end
 	end)
 
@@ -567,10 +588,47 @@ function subscribe_delete_nodes()
 
 	uci:set_list("v2ray", "main", "outbounds", new_outbounds)
 
+	-- Clean up routing rules that reference deleted tags
+	if next(deleted_tags) then
+		local rules_to_fix = {}
+		uci:foreach("v2ray", "routing_rule", function(r)
+			if r["outbound_tag"] and deleted_tags[r["outbound_tag"]] then
+				table.insert(rules_to_fix, r[".name"])
+			end
+		end)
+
+		-- For each affected routing rule, try to find a valid replacement
+		-- Strategy: use first available outbound from remaining outbounds
+		local fallback_tag = nil
+		if #new_outbounds > 0 then
+			-- Get the tag of the first remaining outbound
+			local first_sid = new_outbounds[1]
+			fallback_tag = uci:get("v2ray", first_sid, "tag")
+			-- If no explicit tag, use the section name
+			if not fallback_tag or fallback_tag == "" then
+				fallback_tag = first_sid
+			end
+		end
+
+		-- Update or remove affected routing rules
+		for _, rule_name in ipairs(rules_to_fix) do
+			if fallback_tag then
+				-- Replace with fallback tag
+				uci:set("v2ray", rule_name, "outbound_tag", fallback_tag)
+			else
+				-- No valid outbound available, disable the rule
+				uci:delete("v2ray", rule_name, "outbound_tag")
+			end
+		end
+	end
+
 	-- Update node count
 	if section ~= "all" then
-		uci:set("v2ray", section, "node_count", "0")
-		uci:set("v2ray", section, "status", "nodes_deleted")
+		-- Guard: subscription entry may have been removed already
+		if uci:get("v2ray", section) == "subscribe_list" then
+			uci:set("v2ray", section, "node_count", "0")
+			uci:set("v2ray", section, "status", "nodes_deleted")
+		end
 	else
 		-- Delete all subscribed nodes
 		uci:foreach("v2ray", "subscribe_list", function(s)

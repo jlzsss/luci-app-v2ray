@@ -539,14 +539,25 @@ delete_old_nodes() {
 	outbounds=$(uci get "v2ray.main.outbounds" 2>/dev/null)
 
 	local new_outbounds=""
-	local deleted=0
+	local deleted_tags=""
 
-	uci foreach v2ray outbound "
-		config_get _st \"\$CONFIG_SECTION\" subscribe_tag
-		if [ \"\$_st\" = \"$subscribe_tag\" ]; then
-			uci delete \"v2ray.\$CONFIG_SECTION\" 2>/dev/null
+	# NOTE: do NOT use "uci foreach" here, it runs the block in a subshell
+	# where local variables (e.g. deleted_tags) are NOT propagated back.
+	local sections sid
+	sections=$(uci -q show v2ray | grep '=outbound$' | sed 's/^v2ray\.\([^=]*\)=outbound$/\1/')
+
+	for sid in $sections; do
+		local _st
+		_st=$(uci -q get "v2ray.${sid}.subscribe_tag")
+		if [ "$_st" = "$subscribe_tag" ]; then
+			local _tag
+			_tag=$(uci -q get "v2ray.${sid}.tag")
+			# If node has no explicit tag, V2Ray uses section name as tag
+			[ -z "$_tag" ] && _tag="$sid"
+			deleted_tags="$deleted_tags $_tag"
+			uci -q delete "v2ray.${sid}"
 		fi
-	"
+	done
 
 	# Rebuild outbounds list
 	for sid in $outbounds; do
@@ -560,6 +571,42 @@ delete_old_nodes() {
 	done
 
 	uci set "v2ray.main.outbounds=$new_outbounds"
+
+	# Clean up routing rules that reference deleted tags
+	if [ -n "$deleted_tags" ]; then
+		# Get fallback tag from first remaining outbound
+		local fallback_tag=""
+		for sid in $new_outbounds; do
+			fallback_tag=$(uci get "v2ray.${sid}.tag" 2>/dev/null)
+			if [ -n "$fallback_tag" ]; then
+				break
+			fi
+			# If no explicit tag, use section name
+			fallback_tag="$sid"
+			break
+		done
+
+		# Update routing rules that reference deleted tags
+		local rules rule
+		rules=$(uci -q show v2ray | grep '=routing_rule$' | sed 's/^v2ray\.\([^=]*\)=routing_rule$/\1/')
+		for rule in $rules; do
+			local _ot
+			_ot=$(uci -q get "v2ray.${rule}.outbound_tag")
+			if [ -n "$_ot" ]; then
+				local dt
+				for dt in $deleted_tags; do
+					if [ "$_ot" = "$dt" ]; then
+						if [ -n "$fallback_tag" ]; then
+							uci -q set "v2ray.${rule}.outbound_tag=$fallback_tag"
+						else
+							uci -q delete "v2ray.${rule}.outbound_tag"
+						fi
+						break
+					fi
+				done
+			fi
+		done
+	fi
 }
 
 # Update a single subscription
