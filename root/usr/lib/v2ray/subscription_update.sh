@@ -9,6 +9,16 @@ TIMEOUT=30
 RETRY=3
 TMP_DIR="/tmp/v2ray_subscribe"
 
+# Strip line breaks from values derived from (untrusted) subscription
+# content: they would corrupt line-based config files. Everything else
+# (quotes, $, &, ;, |, ` ...) is kept intact because values are always
+# written as a single double-quoted argument to "uci set" and the UCI
+# library handles escaping. Deleting those characters would silently
+# corrupt legitimate passwords, UUIDs and remarks.
+uci_sanitize() {
+	printf '%s' "$1" | tr -d '\r\n'
+}
+
 log_info() {
 	logger -p daemon.info -t "$LOG_TAG" "$1"
 	echo "[info] $1"
@@ -159,6 +169,15 @@ parse_vmess() {
 	[ -z "$aid" ] && aid="0"
 	[ -z "$net" ] && net="tcp"
 
+	# Sanitize values derived from subscription content before writing to UCI
+	ps=$(uci_sanitize "$ps")
+	add=$(uci_sanitize "$add")
+	port=$(uci_sanitize "$port")
+	id=$(uci_sanitize "$id")
+	aid=$(uci_sanitize "$aid")
+	sni=$(uci_sanitize "$sni")
+	host=$(uci_sanitize "$host")
+
 	local sid
 	sid=$(uci add v2ray outbound)
 	uci set "v2ray.${sid}.alias=${ps}"
@@ -237,6 +256,19 @@ parse_vless() {
 	[ -n "$host" ] && host=$(urldecode "$host")
 	[ -z "$net" ] && net="tcp"
 
+	# Sanitize values derived from subscription content before writing to UCI
+	remark=$(uci_sanitize "$remark")
+	addr=$(uci_sanitize "$addr")
+	port=$(uci_sanitize "$port")
+	id=$(uci_sanitize "$id")
+	host=$(uci_sanitize "$host")
+	sni=$(uci_sanitize "$sni")
+	flow=$(uci_sanitize "$flow")
+	fp=$(uci_sanitize "$fp")
+	pbk=$(uci_sanitize "$pbk")
+	sid_param=$(uci_sanitize "$sid_param")
+	spx=$(uci_sanitize "$spx")
+
 	local sid
 	sid=$(uci add v2ray outbound)
 	uci set "v2ray.${sid}.alias=${remark}"
@@ -309,6 +341,14 @@ parse_trojan() {
 	[ -n "$path" ] && path=$(urldecode "$path")
 	[ -n "$host" ] && host=$(urldecode "$host")
 	[ -z "$net" ] && net="tcp"
+
+	# Sanitize values derived from subscription content before writing to UCI
+	remark=$(uci_sanitize "$remark")
+	addr=$(uci_sanitize "$addr")
+	port=$(uci_sanitize "$port")
+	password=$(uci_sanitize "$password")
+	sni=$(uci_sanitize "$sni")
+	host=$(uci_sanitize "$host")
 
 	local sid
 	sid=$(uci add v2ray outbound)
@@ -390,6 +430,13 @@ parse_shadowsocks() {
 
 	[ -z "$remark" ] && remark="${addr}:${port}"
 
+	# Sanitize values derived from subscription content before writing to UCI
+	remark=$(uci_sanitize "$remark")
+	addr=$(uci_sanitize "$addr")
+	port=$(uci_sanitize "$port")
+	method=$(uci_sanitize "$method")
+	password=$(uci_sanitize "$password")
+
 	local sid
 	sid=$(uci add v2ray outbound)
 	uci set "v2ray.${sid}.alias=${remark}"
@@ -428,9 +475,6 @@ apply_network() {
 			[ -n "$path" ] && uci set "v2ray.${sid}.ss_websocket_path=${path}"
 			if [ -n "$host" ]; then
 				uci add_list "v2ray.${sid}.ss_websocket_headers=Host=${host}"
-				if [ "$security" = "tls" ]; then
-					uci set "v2ray.${sid}.ss_tls_server_name=${host}"
-				fi
 			fi
 			;;
 		kcp|mkcp)
@@ -462,6 +506,13 @@ apply_network() {
 			uci set "v2ray.${sid}.ss_network=tcp"
 			;;
 	esac
+
+	# Only fall back to Host when the link did not carry an explicit SNI:
+	# CDN nodes commonly use a different TLS server name than the HTTP Host.
+	if [ "$security" = "tls" ] && [ -n "$host" ] && \
+		[ -z "$(uci -q get "v2ray.${sid}.ss_tls_server_name" 2>/dev/null)" ]; then
+		uci set "v2ray.${sid}.ss_tls_server_name=${host}"
+	fi
 }
 
 # Filter node by keyword
@@ -687,37 +738,39 @@ update_subscription() {
 		return 1
 	fi
 
-	# Delete old nodes
-	delete_old_nodes "$section"
-
-	# Parse and import nodes
+	# Parse the new nodes into temporary sections first. The previous node
+	# set is only replaced once we know the download produced usable nodes;
+	# otherwise a broken, unsupported or empty subscription would delete
+	# all existing nodes and still report success.
+	local pending_tag="${section}__pending"
 	local node_count=0
 	local added_sections=""
+	local sid=""
+	local alias=""
 
 	while IFS= read -r line; do
 		# Remove carriage returns
 		line=$(echo "$line" | tr -d '\r')
 		[ -z "$line" ] && continue
 
-		local sid=""
+		sid=""
 		case "$line" in
 			vmess://*)
-				sid=$(parse_vmess "$line" "$section")
+				sid=$(parse_vmess "$line" "$pending_tag")
 				;;
 			vless://*)
-				sid=$(parse_vless "$line" "$section")
+				sid=$(parse_vless "$line" "$pending_tag")
 				;;
 			trojan://*)
-				sid=$(parse_trojan "$line" "$section")
+				sid=$(parse_trojan "$line" "$pending_tag")
 				;;
 			ss://*)
-				sid=$(parse_shadowsocks "$line" "$section")
+				sid=$(parse_shadowsocks "$line" "$pending_tag")
 				;;
 		esac
 
 		if [ -n "$sid" ]; then
 			# Apply keyword filter
-			local alias
 			alias=$(uci get "v2ray.${sid}.alias" 2>/dev/null)
 			if should_filter "$alias" "$filter_mode" "$filter_discard_list" "$filter_keep_list"; then
 				uci delete "v2ray.${sid}" 2>/dev/null
@@ -728,15 +781,30 @@ update_subscription() {
 		fi
 	done < "$decoded_file"
 
-	# Add new nodes to outbounds list
-	if [ -n "$added_sections" ]; then
-		local current_outbounds
-		current_outbounds=$(uci get "v2ray.main.outbounds" 2>/dev/null)
+	if [ "$node_count" -eq 0 ]; then
+		# Nothing usable: discard the temporary nodes and keep the old ones.
 		for sid in $added_sections; do
-			current_outbounds="$current_outbounds $sid"
+			uci delete "v2ray.${sid}" 2>/dev/null
 		done
-		uci set "v2ray.main.outbounds=$current_outbounds"
+		log_err "No valid nodes parsed from subscription: $remark (keeping existing nodes)"
+		uci set "v2ray.${section}.status=failed"
+		uci set "v2ray.${section}.last_update=$(date '+%Y-%m-%d %H:%M:%S')"
+		uci commit v2ray
+		rm -rf "$TMP_DIR"
+		return 1
 	fi
+
+	# Parsing succeeded: now replace the old nodes and publish the new ones.
+	delete_old_nodes "$section"
+
+	local current_outbounds
+	current_outbounds=$(uci get "v2ray.main.outbounds" 2>/dev/null)
+	for sid in $added_sections; do
+		uci set "v2ray.${sid}.subscribe_tag=${section}"
+		current_outbounds="$current_outbounds $sid"
+	done
+	current_outbounds="${current_outbounds# }"
+	uci set "v2ray.main.outbounds=${current_outbounds}"
 
 	# Update status
 	uci set "v2ray.${section}.node_count=$node_count"
@@ -787,8 +855,77 @@ update_all() {
 	return $ret
 }
 
+# Regenerate managed cron entries from UCI settings
+# (global auto_update/auto_update_time and per-subscription weekly plans).
+setup_cron() {
+	local cronfile="/etc/crontabs/root"
+	local tag="# v2ray-subscribe"
+	local new_cron
+	new_cron=$(mktemp) || return 1
+	trap 'rm -f "$new_cron"' RETURN
+	grep -v "$tag" "$cronfile" 2>/dev/null > "$new_cron" || true
+
+	# Global auto update (only if a valid cron expression is configured)
+	local auto_update auto_update_time
+	auto_update=$(uci -q get "v2ray.@global_subscribe[0].auto_update" 2>/dev/null)
+	auto_update_time=$(uci -q get "v2ray.@global_subscribe[0].auto_update_time" 2>/dev/null)
+	if [ "$auto_update" = "1" ] && echo "$auto_update_time" | grep -qE '^[0-9*,/-]+([[:space:]][0-9*,/-]+){4}$'; then
+		echo "$auto_update_time /usr/lib/v2ray/subscription_update.sh update_all 1 >/tmp/v2ray_subscribe.log 2>&1 $tag" >> "$new_cron"
+	fi
+
+	# Per-subscription weekly plans (weekday: 0=Sun..6=Sat, 7=daily)
+	local sections section week_mode time_str hour min
+	sections=$(uci -q show v2ray | grep '=subscribe_list$' | sed 's/^v2ray\.\([^=]*\)=subscribe_list$/\1/')
+	for section in $sections; do
+		[ "$(uci -q get "v2ray.${section}.enabled" 2>/dev/null)" = "1" ] || continue
+		week_mode=$(uci -q get "v2ray.${section}.update_week_mode" 2>/dev/null)
+		case "$week_mode" in
+			''|*[!0-9]*) continue ;;
+			7) week_mode="*" ;;
+		esac
+		time_str=$(uci -q get "v2ray.${section}.update_time_mode" 2>/dev/null)
+		hour=$(echo "$time_str" | cut -d: -f1)
+		min=$(echo "$time_str" | cut -d: -f2)
+		case "$hour" in ''|*[!0-9]*) continue ;; esac
+		case "$min" in ''|*[!0-9]*) min="0" ;; esac
+		[ "$hour" -ge 0 ] && [ "$hour" -le 23 ] && [ "$min" -ge 0 ] && [ "$min" -le 59 ] || continue
+		echo "$min $hour * * $week_mode /usr/lib/v2ray/subscription_update.sh update $section 1 >/tmp/v2ray_subscribe.log 2>&1 $tag" >> "$new_cron"
+	done
+
+	if ! cmp -s "$new_cron" "$cronfile" 2>/dev/null; then
+		cat "$new_cron" > "$cronfile"
+		/etc/init.d/cron restart >/dev/null 2>&1 || true
+	fi
+	return 0
+}
+
+# Update only subscriptions flagged for boot update
+boot_update() {
+	local restart="${1:-0}"
+	local sections section ret=0 any=0
+	sections=$(uci -q show v2ray | grep '=subscribe_list$' | sed 's/^v2ray\.\([^=]*\)=subscribe_list$/\1/')
+	for section in $sections; do
+		if [ "$(uci -q get "v2ray.${section}.boot_update" 2>/dev/null)" = "1" ]; then
+			any=1
+			update_subscription "$section" 0 || ret=$?
+		fi
+	done
+	if [ "$restart" = "1" ] && [ "$any" = "1" ]; then
+		log_info "Restarting v2ray service..."
+		/etc/init.d/v2ray restart >/dev/null 2>&1 &
+	fi
+	return $ret
+}
+
 # Main
 case "${1:-}" in
+	setup_cron)
+		setup_cron
+		;;
+	boot_update)
+		check_deps || exit 1
+		boot_update "${2:-0}"
+		;;
 	update)
 		if [ -z "${2:-}" ]; then
 			echo "Usage: $0 update <section> [restart]"

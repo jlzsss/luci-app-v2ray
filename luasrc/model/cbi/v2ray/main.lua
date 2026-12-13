@@ -37,7 +37,7 @@ m:append(Template("v2ray/status_header"))
 
 s = m:section(NamedSection, "main", "v2ray")
 s.addremove = false
-s.anonymos = true
+s.anonymous = true
 
 o = s:option(Flag, "enabled", translate("Enabled"))
 o.rmempty = false

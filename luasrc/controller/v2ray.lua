@@ -289,6 +289,12 @@ function import_vmess_outbound(section_name, obj)
 	uci:set("v2ray", section_name, "s_vmess_user_security", "auto")
 	uci:set("v2ray", section_name, "ss_security", tls)
 
+	-- Keep the explicit SNI from the link; apply_network_settings() will
+	-- only fall back to Host when this is empty.
+	if tls == "tls" and obj["sni"] and obj["sni"] ~= "" then
+		uci:set("v2ray", section_name, "ss_tls_server_name", obj["sni"])
+	end
+
 	local network = obj["net"] or ""
 	local header_type = obj["type"] or ""
 	local path = obj["path"] or ""
@@ -390,6 +396,19 @@ function import_shadowsocks_outbound(section_name, obj)
 	uci:set("v2ray", section_name, "s_shadowsocks_method", obj["method"] or "")
 end
 
+-- Use the Host fallback for the TLS server name only when the link did not
+-- provide an explicit SNI: CDN nodes often use SNI != Host.
+local function apply_tls_sni_fallback(section_name, hosts)
+	if not hosts or not hosts[1] then
+		return
+	end
+
+	local current = uci:get("v2ray", section_name, "ss_tls_server_name")
+	if not current or current == "" then
+		uci:set("v2ray", section_name, "ss_tls_server_name", hosts[1])
+	end
+end
+
 function apply_network_settings(section_name, network, header_type, path, hosts, security)
 	if network == "tcp" then
 		uci:set("v2ray", section_name, "ss_network", "tcp")
@@ -400,8 +419,8 @@ function apply_network_settings(section_name, network, header_type, path, hosts,
 				uci:set_list("v2ray", section_name, "ss_tcp_header_request_headers", host_header)
 			end
 		end
-		if security == "tls" and next(hosts) then
-			uci:set("v2ray", section_name, "ss_tls_server_name", hosts[1])
+		if security == "tls" then
+			apply_tls_sni_fallback(section_name, hosts)
 		end
 	elseif network == "kcp" or network == "mkcp" then
 		uci:set("v2ray", section_name, "ss_network", "kcp")
@@ -417,8 +436,8 @@ function apply_network_settings(section_name, network, header_type, path, hosts,
 			local host_header = string.format("Host=%s", hosts[1])
 			uci:set_list("v2ray", section_name, "ss_websocket_headers", host_header)
 		end
-		if security == "tls" and next(hosts) then
-			uci:set("v2ray", section_name, "ss_tls_server_name", hosts[1])
+		if security == "tls" then
+			apply_tls_sni_fallback(section_name, hosts)
 		end
 	elseif network == "http" or network == "h2" then
 		uci:set("v2ray", section_name, "ss_network", "http")
@@ -428,7 +447,7 @@ function apply_network_settings(section_name, network, header_type, path, hosts,
 		if next(hosts) then
 			uci:set_list("v2ray", section_name, "ss_http_host", hosts)
 			if security == "tls" then
-				uci:set("v2ray", section_name, "ss_tls_server_name", hosts[1])
+				apply_tls_sni_fallback(section_name, hosts)
 			end
 		end
 	elseif network == "grpc" then
@@ -455,7 +474,7 @@ function apply_network_settings(section_name, network, header_type, path, hosts,
 		if next(hosts) then
 			uci:set("v2ray", section_name, "ss_quic_security", hosts[1])
 			if security == "tls" then
-				uci:set("v2ray", section_name, "ss_tls_server_name", hosts[1])
+				apply_tls_sni_fallback(section_name, hosts)
 			end
 		end
 	end

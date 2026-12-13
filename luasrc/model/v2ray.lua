@@ -200,7 +200,7 @@ function get_routelist_status()
 	local chnroute_time = util.exec("date -r %s '+%%Y/%%m/%%d %%H:%%M:%%S'" % util.shellquote(chnroute_file_ipv4))
 
 	local chnroute6_size = util.exec("cat %s | grep -v '^$' | wc -l" % util.shellquote(chnroute_file_ipv6))
-	local chnroute6_time = util.exec("date -r %s '+%%Y/%%m/%%d %%H:%%M:%%S'" % util.shellquote(chnroute_file_ipv4))
+	local chnroute6_time = util.exec("date -r %s '+%%Y/%%m/%%d %%H:%%M:%%S'" % util.shellquote(chnroute_file_ipv6))
 
 	return {
 		chnroute = {

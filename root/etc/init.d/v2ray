@@ -28,6 +28,10 @@ TRANSPARENT_PROXY_EXPECTED=0
 TRANSPARENT_PROXY_PORT=
 TRANSPARENT_PROXY_USE_TPROXY=
 TRANSPARENT_PROXY_ADDITION=
+TRANSPARENT_PROXY_MODE=
+TRANSPARENT_PROXY_ONLY_PRIVILEGED=
+
+NFT_SET_SUPPORTED=
 
 DNSMASQ_RESTART_EXPECTED=0
 
@@ -634,6 +638,14 @@ add_v2ray_redirect_rules() {
 }
 
 add_v2ray_tproxy_rules() {
+	if [ "$FIREWALL_BACKEND" = "nftables" ] ; then
+		add_v2ray_nftables_tproxy_rules "$1" "$2" "$3"
+	else
+		add_v2ray_iptables_tproxy_rules "$1" "$2" "$3"
+	fi
+}
+
+add_v2ray_iptables_tproxy_rules() {
 	local ext_args="$1"
 	local lan_devices="$2"
 	local lan_ipaddrs="$3"
@@ -820,6 +832,165 @@ add_v2ray_iptables_redirect_rules() {
 	fi
 }
 
+# Check whether dnsmasq was built with nftset support (needed to feed
+# resolved domain addresses into the nftables sets).
+nftset_supported() {
+	if [ -z "$NFT_SET_SUPPORTED" ] ; then
+		if command -v dnsmasq >/dev/null 2>&1 && \
+			dnsmasq --version 2>/dev/null | grep -qE '(^|[[:space:]])nftset([[:space:]]|$)' ; then
+			NFT_SET_SUPPORTED=1
+		else
+			NFT_SET_SUPPORTED=0
+		fi
+	fi
+	[ "$NFT_SET_SUPPORTED" = "1" ]
+}
+
+# Emit dnsmasq rules that put resolved domain addresses into the firewall
+# sets: either the legacy ipsets (iptables backend) or native nft sets.
+emit_dns_set_rules() {
+	local content="$1"
+	local resolver="$2"
+	local ipset_v4="$3"
+	local ipset_v6="$4"
+	local nft_v4="$5"
+	local nft_v6="$6"
+
+	local domains prefix=""
+	domains=$(echo "$content" | grep -oE "([0-9a-zA-Z_-]+\.)+[a-zA-Z]{2,}$")
+	[ -n "$domains" ] || return 0
+
+	[ -n "$resolver" ] && prefix="server=/&/$resolver\n"
+
+	if [ "$FIREWALL_BACKEND" = "nftables" ] && nftset_supported ; then
+		echo "$domains" | \
+			sed "s|.*|${prefix}nftset=/&/4#inet#v2ray#$nft_v4,6#inet#v2ray#$nft_v6|"
+	else
+		echo "$domains" | \
+			sed "s|.*|${prefix}ipset=/&/$ipset_v4,$ipset_v6|"
+	fi
+}
+
+# Copy the contents of an ipset into a native nft set.
+nft_set_add_from_ipset() {
+	local set="$1"
+	local ipset_name="$2"
+
+	[ -n "$ipset_name" ] || return 0
+	ipset list "$ipset_name" 2>/dev/null | \
+		awk -v set="$set" '$1 == "add" { print "add element inet v2ray " set " { " $3 " }" }' | \
+		nft -f - 2>/dev/null
+}
+
+nft_sync_sets() {
+	nft_set_add_from_ipset src_direct "$IPSET_SRC_DIRECT_V4"
+	nft_set_add_from_ipset dst_direct "$IPSET_DST_DIRECT_V4"
+	nft_set_add_from_ipset dst_direct6 "$IPSET_DST_DIRECT_V6"
+	nft_set_add_from_ipset dst_proxy "$IPSET_DST_PROXY_V4"
+	nft_set_add_from_ipset dst_proxy6 "$IPSET_DST_PROXY_V6"
+}
+
+# Emit TCP redirect rules for the current proxy mode. ext_args from the
+# iptables backend cannot be reused: it uses xtables syntax.
+nft_tcp_redirect_rules() {
+	local port="$1"
+	local match="meta l4proto tcp"
+	local v4="" v6=""
+
+	[ "x$TRANSPARENT_PROXY_ONLY_PRIVILEGED" = "x1" ] && match="tcp dport 0-1023"
+
+	case "$TRANSPARENT_PROXY_MODE" in
+		cn_proxy|gfwlist_proxy)
+			v4="ip daddr @dst_proxy "
+			v6="ip6 daddr @dst_proxy6 "
+			;;
+	esac
+
+	echo "${v4}${match} redirect to :$port"
+	[ -n "$v6" ] && echo "${v6}${match} redirect to :$port"
+}
+
+# Emit UDP TPROXY rules for the redirect backend (used when UDP or DNS
+# redirection is enabled).
+nft_udp_redirect_rules() {
+	local port="$1"
+	local match="meta l4proto udp"
+
+	[ "$TRANSPARENT_PROXY_ADDITION" = "dns" ] && match="udp dport 53"
+
+	case "$TRANSPARENT_PROXY_MODE" in
+		cn_proxy|gfwlist_proxy)
+			echo "ip daddr @dst_proxy ${match} tproxy ip to :$port meta mark set 0x1 accept"
+			echo "ip6 daddr @dst_proxy6 ${match} tproxy ip6 to :$port meta mark set 0x1 accept"
+			;;
+		*)
+			echo "${match} tproxy ip to :$port meta mark set 0x1 accept"
+			echo "${match} tproxy ip6 to :$port meta mark set 0x1 accept"
+			;;
+	esac
+}
+
+nft_udp_mark_rules() {
+	if [ "$TRANSPARENT_PROXY_ADDITION" = "dns" ] ; then
+		echo "udp dport 53 meta mark set 0x1"
+	else
+		echo "meta l4proto udp meta mark set 0x1"
+	fi
+}
+
+# Emit TCP/UDP TPROXY rules for tproxy mode.
+nft_tproxy_accept_rules() {
+	local port="$1"
+	local tcp_match="meta l4proto tcp"
+	local udp_match="meta l4proto udp"
+
+	[ "x$TRANSPARENT_PROXY_ONLY_PRIVILEGED" = "x1" ] && tcp_match="tcp dport 0-1023"
+	[ "$TRANSPARENT_PROXY_ADDITION" = "dns" ] && udp_match="udp dport 53"
+
+	case "$TRANSPARENT_PROXY_MODE" in
+		cn_proxy|gfwlist_proxy)
+			echo "ip daddr @dst_proxy ${tcp_match} tproxy ip to :$port meta mark set 0x1 accept"
+			echo "ip6 daddr @dst_proxy6 ${tcp_match} tproxy ip6 to :$port meta mark set 0x1 accept"
+			if [ -n "$TRANSPARENT_PROXY_ADDITION" ] ; then
+				echo "ip daddr @dst_proxy ${udp_match} tproxy ip to :$port meta mark set 0x1 accept"
+				echo "ip6 daddr @dst_proxy6 ${udp_match} tproxy ip6 to :$port meta mark set 0x1 accept"
+			fi
+			;;
+		*)
+			echo "${tcp_match} tproxy ip to :$port meta mark set 0x1 accept"
+			echo "${tcp_match} tproxy ip6 to :$port meta mark set 0x1 accept"
+			if [ -n "$TRANSPARENT_PROXY_ADDITION" ] ; then
+				echo "${udp_match} tproxy ip to :$port meta mark set 0x1 accept"
+				echo "${udp_match} tproxy ip6 to :$port meta mark set 0x1 accept"
+			fi
+			;;
+	esac
+}
+
+nft_tproxy_mark_rules() {
+	local tcp_match="meta l4proto tcp"
+	local udp_match="meta l4proto udp"
+	local v4="" v6=""
+
+	[ "x$TRANSPARENT_PROXY_ONLY_PRIVILEGED" = "x1" ] && tcp_match="tcp dport 0-1023"
+	[ "$TRANSPARENT_PROXY_ADDITION" = "dns" ] && udp_match="udp dport 53"
+
+	case "$TRANSPARENT_PROXY_MODE" in
+		cn_proxy|gfwlist_proxy)
+			v4="ip daddr @dst_proxy "
+			v6="ip6 daddr @dst_proxy6 "
+			;;
+	esac
+
+	echo "${v4}${tcp_match} meta mark set 0x1"
+	[ -n "$v6" ] && echo "${v6}${tcp_match} meta mark set 0x1"
+
+	if [ -n "$TRANSPARENT_PROXY_ADDITION" ] ; then
+		echo "${v4}${udp_match} meta mark set 0x1"
+		[ -n "$v6" ] && echo "${v6}${udp_match} meta mark set 0x1"
+	fi
+}
+
 add_v2ray_nftables_redirect_rules() {
 	local ext_args="$1"
 	local lan_devices="$2"
@@ -827,8 +998,6 @@ add_v2ray_nftables_redirect_rules() {
 
 	local port="$TRANSPARENT_PROXY_PORT"
 	local addition="$TRANSPARENT_PROXY_ADDITION"
-	local ipset_src_direct="$IPSET_SRC_DIRECT_V4"
-	local ipset_dst_direct="$IPSET_DST_DIRECT_V4"
 
 	test -n "$port" || return
 
@@ -837,11 +1006,37 @@ add_v2ray_nftables_redirect_rules() {
 			set src_direct {
 				type ipv4_addr
 				flags interval
+				auto-merge
 			}
 
 			set dst_direct {
 				type ipv4_addr
 				flags interval
+				auto-merge
+			}
+
+			set dst_proxy {
+				type ipv4_addr
+				flags interval
+				auto-merge
+			}
+
+			set src_direct6 {
+				type ipv6_addr
+				flags interval
+				auto-merge
+			}
+
+			set dst_direct6 {
+				type ipv6_addr
+				flags interval
+				auto-merge
+			}
+
+			set dst_proxy6 {
+				type ipv6_addr
+				flags interval
+				auto-merge
 			}
 
 			chain prerouting {
@@ -866,7 +1061,9 @@ add_v2ray_nftables_redirect_rules() {
 				meta mark 0xff return
 				ip saddr @src_direct return
 				ip daddr @dst_direct return
-				$ext_args redirect to :$port
+				ip6 saddr @src_direct6 return
+				ip6 daddr @dst_direct6 return
+				$(nft_tcp_redirect_rules "$port")
 			}
 		}
 	EOF
@@ -882,56 +1079,161 @@ add_v2ray_nftables_redirect_rules() {
 					$(
 						if [ -n "$lan_devices" ] ; then
 							for device in $lan_devices ; do
-								echo "iifname \"$device\" udp jump v2ray_tproxy"
+								echo "iifname \"$device\" meta l4proto udp jump v2ray_tproxy"
 							done
 						else
-							echo "udp jump v2ray_tproxy"
+							echo "meta l4proto udp jump v2ray_tproxy"
 						fi
 					)
 				}
 
 				chain output_mangle {
 					type route hook output priority mangle; policy accept;
-					udp jump v2ray_mark
+					meta l4proto udp jump v2ray_mark
 				}
 
 				chain v2ray_tproxy {
 					meta mark 0xff return
+					ip saddr @src_direct return
+					ip daddr @dst_direct return
+					ip6 saddr @src_direct6 return
+					ip6 daddr @dst_direct6 return
 					$(
 						if [ -n "$lan_ipaddrs" ] ; then
 							for ipaddr in $lan_ipaddrs ; do
-								echo "udp dport 53 ip daddr $ipaddr tproxy to :$port meta mark set 0x1 accept"
+								case "$ipaddr" in
+									*:*)
+										echo "udp dport 53 ip6 daddr $ipaddr tproxy ip6 to :$port meta mark set 0x1 accept"
+										;;
+									*)
+										echo "udp dport 53 ip daddr $ipaddr tproxy ip to :$port meta mark set 0x1 accept"
+										;;
+								esac
 							done
 						fi
 					)
-					ip daddr @dst_direct return
-					$(
-						if [ "$addition" = "dns" ] ; then
-							echo "udp dport 53 tproxy to :$port meta mark set 0x1 accept"
-						else
-							echo "tproxy to :$port meta mark set 0x1 accept"
-						fi
-					)
+					$(nft_udp_redirect_rules "$port")
 				}
 
 				chain v2ray_mark {
 					meta mark 0xff return
 					ip saddr @src_direct return
 					ip daddr @dst_direct return
-					$(
-						if [ "$addition" = "dns" ] ; then
-							echo "udp dport 53 meta mark set 0x1"
-						else
-							echo "meta mark set 0x1"
-						fi
-					)
+					ip6 saddr @src_direct6 return
+					ip6 daddr @dst_direct6 return
+					$(nft_udp_mark_rules)
 				}
 			}
 		EOF
 	fi
 
-	ipset list $ipset_src_direct 2>/dev/null | grep "add " | awk '{print "add @src_direct " $2}' | nft -f - 2>/dev/null
-	ipset list $ipset_dst_direct 2>/dev/null | grep "add " | awk '{print "add @dst_direct " $2}' | nft -f - 2>/dev/null
+	nft_sync_sets
+}
+
+add_v2ray_nftables_tproxy_rules() {
+	local ext_args="$1"
+	local lan_devices="$2"
+	local lan_ipaddrs="$3"
+
+	local port="$TRANSPARENT_PROXY_PORT"
+	local addition="$TRANSPARENT_PROXY_ADDITION"
+
+	test -n "$port" || return
+
+	ip rule add fwmark 1 lookup 100
+	ip route add local 0.0.0.0/0 dev lo table 100 2>/dev/null
+
+	nft -f - <<-EOF 2>/dev/null
+		table inet v2ray {
+			set src_direct {
+				type ipv4_addr
+				flags interval
+				auto-merge
+			}
+
+			set dst_direct {
+				type ipv4_addr
+				flags interval
+				auto-merge
+			}
+
+			set dst_proxy {
+				type ipv4_addr
+				flags interval
+				auto-merge
+			}
+
+			set src_direct6 {
+				type ipv6_addr
+				flags interval
+				auto-merge
+			}
+
+			set dst_direct6 {
+				type ipv6_addr
+				flags interval
+				auto-merge
+			}
+
+			set dst_proxy6 {
+				type ipv6_addr
+				flags interval
+				auto-merge
+			}
+
+			chain prerouting_mangle {
+				type filter hook prerouting priority mangle; policy accept;
+				$(
+					if [ -n "$lan_devices" ] ; then
+						for device in $lan_devices ; do
+							echo "iifname \"$device\" meta l4proto { tcp, udp } jump v2ray_tproxy"
+						done
+					else
+						echo "meta l4proto { tcp, udp } jump v2ray_tproxy"
+					fi
+				)
+			}
+
+			chain output_mangle {
+				type route hook output priority mangle; policy accept;
+				meta l4proto { tcp, udp } jump v2ray_mark
+			}
+
+			chain v2ray_tproxy {
+				meta mark 0xff return
+				ip saddr @src_direct return
+				ip daddr @dst_direct return
+				ip6 saddr @src_direct6 return
+				ip6 daddr @dst_direct6 return
+				$(
+					if [ -n "$lan_ipaddrs" ] ; then
+						for ipaddr in $lan_ipaddrs ; do
+							case "$ipaddr" in
+								*:*)
+									echo "udp dport 53 ip6 daddr $ipaddr tproxy ip6 to :$port meta mark set 0x1 accept"
+									;;
+								*)
+									echo "udp dport 53 ip daddr $ipaddr tproxy ip to :$port meta mark set 0x1 accept"
+									;;
+							esac
+						done
+					fi
+				)
+				$(nft_tproxy_accept_rules "$port")
+			}
+
+			chain v2ray_mark {
+				meta mark 0xff return
+				ip saddr @src_direct return
+				ip daddr @dst_direct return
+				ip6 saddr @src_direct6 return
+				ip6 daddr @dst_direct6 return
+				$(nft_tproxy_mark_rules)
+			}
+		}
+	EOF
+
+	nft_sync_sets
 }
 
 create_v2ray_ipset() {
@@ -1014,29 +1316,14 @@ init_rules_for_listfile() {
 			sed "s/.*/add $IPSET_DST_DIRECT_V4 & timeout 0/" | \
 			ipset -! restore 2>/dev/null
 
-		if [ "$FIREWALL_BACKEND" = "nftables" ] ; then
-			echo "$direct_content" | \
-				grep -oE "[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?" | \
-				sed "s/.*/add @dst_direct &/" | \
-				nft -f - 2>/dev/null
-		fi
-
 		echo "$direct_content" | \
 			grep -oE "([0-9a-fA-F]{0,4}:){1,7}([0-9a-fA-F]){0,4}(/[0-9]{1,2})?" | \
 			sed "s/.*/add $IPSET_DST_DIRECT_V6 & timeout 0/" | \
 			ipset -! restore 2>/dev/null
 
-		if [ -n "$direct_list_dns" ] ; then
-			echo "$direct_content" | \
-				grep -oE "([0-9a-zA-Z_-]+\.)+[a-zA-Z]{2,}$" | \
-				sed "s|.*|server=/&/$direct_list_dns\nipset=/&/$IPSET_DST_DIRECT_V4,$IPSET_DST_DIRECT_V6|" \
-				>>"$FILE_V2RAY_DNSMASQ_CACHE"
-		else
-			echo "$direct_content" | \
-				grep -oE "([0-9a-zA-Z_-]+\.)+[a-zA-Z]{2,}$" | \
-				sed "s|.*|ipset=/&/$IPSET_DST_DIRECT_V4,$IPSET_DST_DIRECT_V6|" \
-				>>"$FILE_V2RAY_DNSMASQ_CACHE"
-		fi
+		emit_dns_set_rules "$direct_content" "$direct_list_dns" \
+			"$IPSET_DST_DIRECT_V4" "$IPSET_DST_DIRECT_V6" \
+			"dst_direct" "dst_direct6" >>"$FILE_V2RAY_DNSMASQ_CACHE"
 	fi
 
 	# For proxy list
@@ -1054,17 +1341,9 @@ init_rules_for_listfile() {
 			sed "s/.*/add $IPSET_DST_PROXY_V6 & timeout 0/" | \
 			ipset -! restore 2>/dev/null
 
-		if [ -n "$proxy_list_dns" ] ; then
-			echo "$proxy_content" | \
-				grep -oE "([0-9a-zA-Z_-]+\.)+[a-zA-Z]{2,}$" | \
-				sed "s|.*|server=/&/$proxy_list_dns\nipset=/&/$IPSET_DST_PROXY_V4,$IPSET_DST_PROXY_V6|" \
-				>>"$FILE_V2RAY_DNSMASQ_CACHE"
-		else
-			echo "$proxy_content" | \
-				grep -oE "([0-9a-zA-Z_-]+\.)+[a-zA-Z]{2,}$" | \
-				sed "s|.*|ipset=/&/$IPSET_DST_PROXY_V4,$IPSET_DST_PROXY_V6|" \
-				>>"$FILE_V2RAY_DNSMASQ_CACHE"
-		fi
+		emit_dns_set_rules "$proxy_content" "$proxy_list_dns" \
+			"$IPSET_DST_PROXY_V4" "$IPSET_DST_PROXY_V6" \
+			"dst_proxy" "dst_proxy6" >>"$FILE_V2RAY_DNSMASQ_CACHE"
 	fi
 
   # For local devices outbound list
@@ -1076,13 +1355,6 @@ init_rules_for_listfile() {
 			grep -oE "[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?" | \
 			sed "s/.*/add $IPSET_SRC_DIRECT_V4 & timeout 0/" | \
 			ipset -! restore 2>/dev/null
-
-		if [ "$FIREWALL_BACKEND" = "nftables" ] ; then
-			echo "$src_content" | \
-				grep -oE "[0-9]{1,3}(\.[0-9]{1,3}){3}(/[0-9]{1,2})?" | \
-				sed "s/.*/add @src_direct &/" | \
-				nft -f - 2>/dev/null
-		fi
 	fi
 
 }
@@ -2876,6 +3148,13 @@ setup_transparent_proxy() {
 
 	_info "Transparent proxy mode: $proxy_mode"
 
+	TRANSPARENT_PROXY_MODE="${proxy_mode:-default}"
+	TRANSPARENT_PROXY_ONLY_PRIVILEGED="$only_privileged_ports"
+
+	if [ "$FIREWALL_BACKEND" = "nftables" ] && ! nftset_supported ; then
+		_err "dnsmasq was built without nftset support; domain-based nftables matching is unavailable"
+	fi
+
 	create_v2ray_ipset
 	init_rules_for_listfile "$direct_list_dns" "$proxy_list_dns"
 
@@ -2921,15 +3200,9 @@ setup_transparent_proxy() {
 			local gfwlist="$(get_file_content "gfwlist")"
 
 			if [ -n "$gfwlist" ] ; then
-				if [ -n "$proxy_list_dns" ] ; then
-					echo "$gfwlist" | \
-						sed "s|.*|server=/&/$proxy_list_dns\nipset=/&/$IPSET_DST_PROXY_V4,$IPSET_DST_PROXY_V6|" \
-						>> "$FILE_V2RAY_DNSMASQ_CACHE"
-				else
-					echo "$gfwlist" | \
-						sed "s|.*|ipset=/&/$IPSET_DST_PROXY_V4,$IPSET_DST_PROXY_V6|" \
-						>> "$FILE_V2RAY_DNSMASQ_CACHE"
-				fi
+				emit_dns_set_rules "$gfwlist" "$proxy_list_dns" \
+					"$IPSET_DST_PROXY_V4" "$IPSET_DST_PROXY_V6" \
+					"dst_proxy" "dst_proxy6" >> "$FILE_V2RAY_DNSMASQ_CACHE"
 			fi
 
 			ext_args="-m set --match-set $IPSET_DST_PROXY_V4 dst"
@@ -3178,6 +3451,17 @@ start_service() {
 
 	config_load "$NAME"
 
+	# Keep subscription auto-update cron entries in sync with UCI and
+	# refresh boot-enabled subscriptions once per boot (synchronous
+	# cron sync is cheap; the download itself runs in background).
+	if [ -x /usr/lib/v2ray/subscription_update.sh ] ; then
+		/usr/lib/v2ray/subscription_update.sh setup_cron >/dev/null 2>&1
+		if [ ! -f /tmp/v2ray_boot_update.done ] ; then
+			touch /tmp/v2ray_boot_update.done
+			nohup /usr/lib/v2ray/subscription_update.sh boot_update 1 >/tmp/v2ray_subscribe.log 2>&1 &
+		fi
+	fi
+
 	if ! init_transparent_proxy ; then
 		gracefully_restart_dnsmasq
 		return 1
@@ -3193,6 +3477,8 @@ start_service() {
 		TRANSPARENT_PROXY_EXPECTED \
 		TRANSPARENT_PROXY_PORT \
 		TRANSPARENT_PROXY_ADDITION \
+		TRANSPARENT_PROXY_MODE \
+		TRANSPARENT_PROXY_ONLY_PRIVILEGED \
 		DNSMASQ_RESTART_EXPECTED
 }
 
