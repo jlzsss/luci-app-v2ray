@@ -3435,19 +3435,128 @@ start_instance() {
 	procd_close_instance
 }
 
-start_service() {
-	clear_transparent_proxy
+# --- Configuration integrity -------------------------------------------------
+# A UCI config that became zero-filled (power loss while flashing, interrupted
+# write, ...) is not valid text. libuci fails to parse it, LuCI then renders no
+# configuration at all and the service cannot load any section. Detect such a
+# file, keep a copy for debugging and restore a usable configuration.
 
-	# Strip ALL carriage returns from config file before loading.
-	# \r contamination causes uci_validate_section to reject values
-	# (e.g., "tls\r" fails or("none","tls","reality") validation),
-	# which prevents tlsSettings/realitySettings from being generated.
-	# Using tr -d is more reliable than sed -i on all OpenWrt versions.
-	if [ -f /etc/config/$NAME ]; then
-		tr -d '\r' < /etc/config/$NAME > /tmp/v2ray_config_clean
-		cat /tmp/v2ray_config_clean > /etc/config/$NAME
-		rm -f /tmp/v2ray_config_clean
+config_file_contains_nul() {
+	[ -f "$1" ] || return 1
+	od -An -tx1 "$1" 2>/dev/null | grep -q ' 00'
+}
+
+v2ray_config_valid() {
+	local file="/etc/config/$NAME"
+	local dump
+
+	[ -s "$file" ] || return 1
+	config_file_contains_nul "$file" && return 1
+	dump=$(uci -q show "$NAME" 2>/dev/null) || return 1
+	# libuci must parse the file and the "main" section the LuCI pages are
+	# anchored on must exist, otherwise the web UI renders empty.
+	printf '%s\n' "$dump" | grep -q "^${NAME}\.main=" || return 1
+
+	return 0
+}
+
+v2ray_config_restore() {
+	local file="/etc/config/$NAME"
+	local rom_file="/rom/etc/config/$NAME"
+	local tmp="/etc/config/.${NAME}.restore.$$"
+	local dump
+
+	# Keep the broken file around for post-mortem analysis.
+	[ -f "$file" ] && cp "$file" "/tmp/${NAME}.config.corrupt" 2>/dev/null
+
+	# The file still parses, only the "main" section is gone. Re-create that
+	# section and leave everything else (servers, subscriptions) untouched.
+	dump=$(uci -q show "$NAME" 2>/dev/null)
+	if [ -n "$dump" ] && ! config_file_contains_nul "$file" ; then
+		uci -q set "${NAME}.main=v2ray" >/dev/null 2>&1
+		uci -q set "${NAME}.main.enabled=0" >/dev/null 2>&1
+		uci -q commit "$NAME" >/dev/null 2>&1
+		if v2ray_config_valid ; then
+			_info "Recreated missing '$NAME.main' section"
+			return 0
+		fi
 	fi
+
+	# Prefer the pristine copy shipped in the read-only rootfs.
+	if [ -s "$rom_file" ] && ! config_file_contains_nul "$rom_file" ; then
+		if cp "$rom_file" "$tmp" && [ -s "$tmp" ] && mv -f "$tmp" "$file" ; then
+			if v2ray_config_valid ; then
+				_info "Restored corrupted configuration from $rom_file"
+				return 0
+			fi
+		fi
+		rm -f "$tmp"
+	fi
+
+	# No usable pristine copy: rebuild the minimal sections the LuCI pages
+	# need (same defaults as uci-defaults/40_luci-v2ray) so the web
+	# interface stays usable.
+	rm -f "$file"
+	uci -q batch <<-EOF >/dev/null 2>&1
+		add v2ray v2ray
+		rename v2ray.@v2ray[-1]="main"
+		set v2ray.main.enabled="0"
+		set v2ray.main.core_type="v2ray"
+		set v2ray.main.firewall_backend="auto"
+		commit v2ray
+	EOF
+	uci -q batch <<-EOF >/dev/null 2>&1
+		add v2ray dns
+		rename v2ray.@dns[-1]="main_dns"
+		set v2ray.main_dns.enabled="0"
+		add v2ray routing
+		rename v2ray.@routing[-1]="main_routing"
+		set v2ray.main_routing.enabled="0"
+		add v2ray policy
+		rename v2ray.@policy[-1]="main_policy"
+		set v2ray.main_policy.enabled="0"
+		add v2ray reverse
+		rename v2ray.@reverse[-1]="main_reverse"
+		set v2ray.main_reverse.enabled="0"
+		add v2ray transparent_proxy
+		rename v2ray.@transparent_proxy[-1]="main_transparent_proxy"
+		set v2ray.main_transparent_proxy.redirect_port=""
+		commit v2ray
+	EOF
+	_info "Recreated minimal configuration in $file"
+}
+
+v2ray_config_strip_cr() {
+	local file="/etc/config/$NAME"
+	local cr tmp
+
+	cr=$(printf '\r')
+	grep -q "$cr" "$file" 2>/dev/null || return 0
+
+	# Replace atomically: never truncate the live config in place, an
+	# interrupted write would leave it empty/zero-filled and break LuCI.
+	tmp="/etc/config/.${NAME}.cr.$$"
+	if tr -d '\r' < "$file" > "$tmp" && [ -s "$tmp" ] ; then
+		mv -f "$tmp" "$file"
+	else
+		rm -f "$tmp"
+	fi
+}
+
+sanitize_config() {
+	local file="/etc/config/$NAME"
+
+	if ! v2ray_config_valid ; then
+		_err "Configuration file $file is missing, empty or corrupted"
+		v2ray_config_restore
+	fi
+
+	[ -f "$file" ] && v2ray_config_strip_cr
+}
+
+start_service() {
+	sanitize_config
+	clear_transparent_proxy
 
 	config_load "$NAME"
 

@@ -2,9 +2,76 @@
 -- Licensed to the public under the MIT License.
 
 local http = require "luci.http"
-local uci = require "luci.model.uci".cursor()
 local sys = require "luci.sys"
 local fs = require "nixio.fs"
+
+-- Self-heal /etc/config/v2ray when it is empty, zero-filled or has lost its
+-- "main" section. A power loss while a flash write was in progress can leave
+-- the file full of NUL bytes; libuci then fails to parse it, LuCI renders no
+-- configuration at all and the service loads no section. Restore the pristine
+-- copy from the read-only rootfs (or a minimal default) so the web UI works.
+local MINIMAL_CONFIG = [[
+config v2ray 'main'
+	option enabled '0'
+	option core_type 'v2ray'
+	option firewall_backend 'auto'
+
+config dns 'main_dns'
+	option enabled '0'
+
+config routing 'main_routing'
+	option enabled '0'
+
+config policy 'main_policy'
+	option enabled '0'
+
+config reverse 'main_reverse'
+	option enabled '0'
+
+config transparent_proxy 'main_transparent_proxy'
+	option redirect_port ''
+]]
+
+local function repair_config_file()
+	local dst = "/etc/config/v2ray"
+	local data = fs.readfile(dst)
+
+	local unreadable = not data or #data == 0 or data:find("\0", 1, true)
+	if not unreadable then
+		local dump = sys.exec("uci -q show v2ray 2>/dev/null") or ""
+		if dump:find("v2ray.main=", 1, true) then
+			return
+		end
+		if dump ~= "" then
+			-- The file still parses, only the anchor section is gone: keep
+			-- the existing configuration (servers, subscriptions) intact.
+			sys.exec("uci -q set v2ray.main=v2ray; " ..
+				"uci -q set v2ray.main.enabled=0; " ..
+				"uci -q commit v2ray")
+			return
+		end
+	end
+
+	-- Keep the broken file around for post-mortem analysis.
+	if data and #data > 0 then
+		fs.writefile("/tmp/v2ray.config.corrupt", data)
+	end
+
+	local replacement = fs.readfile("/rom/etc/config/v2ray")
+	if not replacement or #replacement == 0 or replacement:find("\0", 1, true) then
+		replacement = MINIMAL_CONFIG
+	end
+
+	local tmp = "/etc/config/.v2ray.repair"
+	if not (fs.writefile(tmp, replacement) and fs.rename(tmp, dst)) then
+		fs.writefile(dst, replacement)
+		fs.unlink(tmp)
+	end
+end
+
+repair_config_file()
+
+local uci = require "luci.model.uci".cursor()
 local v2ray = require "luci.model.v2ray"
 local i18n = require "luci.i18n"
 local util = require "luci.util"
@@ -12,7 +79,7 @@ local util = require "luci.util"
 module("luci.controller.v2ray", package.seeall)
 
 function index()
-	if not nixio.fs.access("/etc/config/v2ray") then
+	if not fs.access("/etc/config/v2ray") then
 		return
 	end
 
