@@ -5,6 +5,89 @@ local dsp = require "luci.dispatcher"
 local http = require "luci.http"
 local uci = require "luci.model.uci".cursor()
 
+-- Remove outbound nodes whose subscription no longer exists. Besides being a
+-- safety net for the cascade delete below, this heals configurations where a
+-- subscription was removed earlier (or by another tool / older version) and
+-- left its imported nodes behind. Also drops dangling entries from
+-- main.outbounds and repoints routing rules that referenced removed nodes.
+local function cleanup_orphan_nodes()
+	local subscriptions = {}
+
+	uci:foreach("v2ray", "subscribe_list", function (s)
+		subscriptions[s[".name"]] = true
+	end)
+
+	local to_delete = {}
+	local deleted_tags = {}
+
+	uci:foreach("v2ray", "outbound", function (o)
+		local st = o["subscribe_tag"]
+		if st and st ~= "" and not subscriptions[st] then
+			to_delete[#to_delete + 1] = o[".name"]
+			local node_tag = o["tag"]
+			if not node_tag or node_tag == "" then
+				node_tag = o[".name"]
+			end
+			deleted_tags[node_tag] = true
+		end
+	end)
+
+	if #to_delete == 0 then
+		return 0
+	end
+
+	local delete_set = {}
+	for _, sid in ipairs(to_delete) do
+		delete_set[sid] = true
+	end
+
+	-- Rebuild main.outbounds, dropping deleted and dangling references.
+	local outbounds = uci:get_list("v2ray", "main", "outbounds") or {}
+	local new_outbounds = {}
+	for _, sid in ipairs(outbounds) do
+		if not delete_set[sid] and uci:get("v2ray", sid) then
+			new_outbounds[#new_outbounds + 1] = sid
+		end
+	end
+
+	for _, sid in ipairs(to_delete) do
+		uci:delete("v2ray", sid)
+	end
+
+	if #new_outbounds > 0 then
+		uci:set_list("v2ray", "main", "outbounds", new_outbounds)
+	else
+		uci:delete("v2ray", "main", "outbounds")
+	end
+
+	-- Repoint routing rules that referenced the removed node tags.
+	local fallback_tag = nil
+	if #new_outbounds > 0 then
+		local first = new_outbounds[1]
+		fallback_tag = uci:get("v2ray", first, "tag")
+		if not fallback_tag or fallback_tag == "" then
+			fallback_tag = first
+		end
+	end
+
+	uci:foreach("v2ray", "routing_rule", function (r)
+		if r["outbound_tag"] and deleted_tags[r["outbound_tag"]] then
+			if fallback_tag then
+				uci:set("v2ray", r[".name"], "outbound_tag", fallback_tag)
+			else
+				uci:delete("v2ray", r[".name"], "outbound_tag")
+			end
+		end
+	end)
+
+	uci:save("v2ray")
+	uci:commit("v2ray")
+
+	return #to_delete
+end
+
+cleanup_orphan_nodes()
+
 local m, s, o
 
 m = Map("v2ray", "%s - %s" % { translate("V2Ray"), translate("Subscription") })
